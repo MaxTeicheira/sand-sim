@@ -17,166 +17,462 @@
     padding: 2rem; cursor: pointer;
   }
   #prompt span { background: rgba(255,255,255,0.1); padding: 1.2rem 2rem; border-radius: 12px; }
+  #toolbar {
+    position: fixed; bottom: 0; left: 0; width: 100%;
+    height: calc(52px + env(safe-area-inset-bottom, 0px));
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+    background: rgba(20, 20, 40, 0.85);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    display: flex; align-items: center; justify-content: center;
+    gap: 12px; z-index: 5;
+  }
+  .mat-btn {
+    width: 36px; height: 36px; border-radius: 50%; border: 2px solid transparent;
+    cursor: pointer; transition: border-color 0.15s, box-shadow 0.15s;
+    -webkit-tap-highlight-color: transparent;
+  }
+  .mat-btn.active {
+    border-color: #fff;
+    box-shadow: 0 0 8px rgba(255,255,255,0.5);
+  }
 </style>
 </head>
 <body>
 <div id="prompt"><span>Tap to start<br><small style="opacity:0.6">Tilt your phone to change gravity direction</small></span></div>
 <canvas id="c"></canvas>
+<div id="toolbar"></div>
 <script>
 (() => {
   const canvas = document.getElementById('c');
   const ctx = canvas.getContext('2d');
+  const toolbar = document.getElementById('toolbar');
+
+  // --- Material constants (high nibble) ---
+  const EMPTY     = 0x00;
+  const MAT_SAND  = 0x10;
+  const MAT_WATER = 0x20;
+  const MAT_STONE = 0x30;
+  const MAT_WOOD  = 0x40;
+  const MAT_FIRE  = 0x50;
+  const MAT_ICE   = 0x60;
+
+  // --- Helpers ---
+  function matType(cell)    { return cell & 0xF0; }
+  function matVariant(cell) { return cell & 0x0F; }
+  function makeCell(type, variant) { return (type & 0xF0) | (variant & 0x0F); }
+  function isSolid(cell) {
+    const t = matType(cell);
+    return t === MAT_STONE || t === MAT_WOOD || t === MAT_ICE;
+  }
+  function isLiquid(cell) { return matType(cell) === MAT_WATER; }
+  function isMovable(cell) {
+    const t = matType(cell);
+    return t === MAT_SAND || t === MAT_WATER || t === MAT_FIRE;
+  }
+
+  // --- Color palettes ---
+  const SAND_COLORS = [
+    [224, 199, 122], [210, 180, 100], [235, 210, 140],
+    [200, 170, 90],  [240, 220, 155], [190, 160, 85],
+  ];
+  const WATER_COLORS = [
+    [30, 100, 200], [40, 120, 220], [50, 130, 240], [35, 110, 210],
+  ];
+  const STONE_COLORS = [
+    [128, 128, 130], [140, 140, 142], [120, 120, 122], [135, 135, 137],
+  ];
+  const WOOD_COLORS = [
+    [139, 90, 43], [120, 75, 35], [150, 100, 50], [130, 85, 40],
+  ];
+  const ICE_COLORS = [
+    [180, 220, 255], [200, 235, 255], [170, 210, 245], [190, 225, 250],
+  ];
+
+  function fireColor(lifetime) {
+    // bright yellow (life=15) → dark red (life=0)
+    const t = lifetime / 15;
+    return [
+      Math.floor(255),
+      Math.floor(220 * t),
+      Math.floor(50 * t * t),
+    ];
+  }
+
+  function getCellColor(cell) {
+    const type = matType(cell);
+    const v = matVariant(cell);
+    switch (type) {
+      case MAT_SAND:  return SAND_COLORS[v % SAND_COLORS.length];
+      case MAT_WATER: return WATER_COLORS[v % WATER_COLORS.length];
+      case MAT_STONE: return STONE_COLORS[v % STONE_COLORS.length];
+      case MAT_WOOD:  return WOOD_COLORS[v % WOOD_COLORS.length];
+      case MAT_FIRE:  return fireColor(v);
+      case MAT_ICE:   return ICE_COLORS[v % ICE_COLORS.length];
+      default: return null;
+    }
+  }
+
+  // --- Material button definitions ---
+  const MATERIALS = [
+    { type: MAT_SAND,  label: 'Sand',  color: '#e0c77a' },
+    { type: MAT_WATER, label: 'Water', color: '#2878dc' },
+    { type: MAT_STONE, label: 'Stone', color: '#808082' },
+    { type: MAT_WOOD,  label: 'Wood',  color: '#8b5a2b' },
+    { type: MAT_FIRE,  label: 'Fire',  color: '#ff6600' },
+    { type: MAT_ICE,   label: 'Ice',   color: '#b4dcff' },
+  ];
+
+  let activeMaterial = MAT_SAND;
+
+  // --- Build toolbar ---
+  MATERIALS.forEach((mat, i) => {
+    const btn = document.createElement('button');
+    btn.className = 'mat-btn' + (i === 0 ? ' active' : '');
+    btn.style.background = mat.color;
+    btn.title = mat.label;
+    btn.setAttribute('data-mat', mat.type);
+    btn.addEventListener('pointerdown', e => {
+      e.stopPropagation();
+      e.preventDefault();
+      activeMaterial = mat.type;
+      toolbar.querySelectorAll('.mat-btn').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+    });
+    btn.addEventListener('pointermove', e => { e.stopPropagation(); });
+    btn.addEventListener('pointerup', e => { e.stopPropagation(); });
+    toolbar.appendChild(btn);
+  });
+  // Stop toolbar from triggering canvas events
+  toolbar.addEventListener('pointerdown', e => e.stopPropagation());
+  toolbar.addEventListener('pointermove', e => e.stopPropagation());
+  toolbar.addEventListener('pointerup', e => e.stopPropagation());
 
   // --- Grid setup ---
   const SCALE = 3;
+  const TOOLBAR_PX = 52;
   let cols, rows;
   let grid, nextGrid;
+  let vx, vy; // velocity buffers
+  let nvx, nvy;
+  let imgData; // cached ImageData
   let gravityX = 0;
   let gravityY = 1;
   let pointerDown = false;
   let pointerX = 0, pointerY = 0;
   let orientationEnabled = false;
 
-  const EMPTY = 0;
-  const SAND_COLORS = [
-    [224, 199, 122],
-    [210, 180, 100],
-    [235, 210, 140],
-    [200, 170, 90],
-    [240, 220, 155],
-    [190, 160, 85],
-  ];
+  // --- Pointer tracking for fling ---
+  let pointerHistory = []; // {x, y, t}
+  let activePointers = new Map(); // pointerId → {x, y}
+  let isPinching = false;
+  let lastPinchDist = 0;
+
+  // --- Shake detection ---
+  let lastAccel = null;
+  let jerkTimes = [];
+  let shakeCooldown = 0;
 
   function resize() {
+    const toolbarH = Math.floor(TOOLBAR_PX / SCALE);
     canvas.width = Math.floor(window.innerWidth / SCALE);
-    canvas.height = Math.floor(window.innerHeight / SCALE);
+    canvas.height = Math.floor((window.innerHeight - TOOLBAR_PX) / SCALE);
     cols = canvas.width;
     rows = canvas.height;
-    const oldGrid = grid;
     grid = new Uint8Array(cols * rows);
     nextGrid = new Uint8Array(cols * rows);
-    if (oldGrid) {
-      const copyW = Math.min(cols, Math.floor(oldGrid.length / rows) || cols);
-      // best effort copy — just keep existing sand
-    }
+    vx = new Float32Array(cols * rows);
+    vy = new Float32Array(cols * rows);
+    nvx = new Float32Array(cols * rows);
+    nvy = new Float32Array(cols * rows);
+    imgData = ctx.createImageData(cols, rows);
   }
 
   function idx(x, y) { return y * cols + x; }
   function inBounds(x, y) { return x >= 0 && x < cols && y >= 0 && y < rows; }
-  function isEmpty(x, y) { return inBounds(x, y) && grid[idx(x, y)] === EMPTY; }
-  function get(x, y) { return inBounds(x, y) ? grid[idx(x, y)] : 1; }
 
-  function spawnSand(cx, cy, radius) {
+  function spawnMaterial(cx, cy, radius) {
     const r = Math.floor(radius / SCALE);
     for (let dx = -r; dx <= r; dx++) {
       for (let dy = -r; dy <= r; dy++) {
         if (dx * dx + dy * dy > r * r) continue;
         const x = cx + dx;
         const y = cy + dy;
-        if (inBounds(x, y) && grid[idx(x, y)] === EMPTY && Math.random() < 0.4) {
-          grid[idx(x, y)] = 1 + Math.floor(Math.random() * SAND_COLORS.length);
+        if (!inBounds(x, y)) continue;
+        const i = idx(x, y);
+        if (grid[i] !== EMPTY && activeMaterial !== MAT_FIRE) continue;
+        if (Math.random() > 0.4) continue;
+
+        let variant;
+        switch (activeMaterial) {
+          case MAT_SAND:  variant = Math.floor(Math.random() * 6); break;
+          case MAT_WATER: variant = Math.floor(Math.random() * 4); break;
+          case MAT_STONE: variant = Math.floor(Math.random() * 4); break;
+          case MAT_WOOD:  variant = Math.floor(Math.random() * 4); break;
+          case MAT_FIRE:  variant = 15; break; // max lifetime
+          case MAT_ICE:   variant = Math.floor(Math.random() * 4); break;
+          default: variant = 0;
         }
+        // Fire can overwrite empty or wood
+        if (activeMaterial === MAT_FIRE) {
+          if (grid[i] !== EMPTY && matType(grid[i]) !== MAT_WOOD) continue;
+        }
+        grid[i] = makeCell(activeMaterial, variant);
       }
     }
   }
 
+  // --- Update rules ---
   function update() {
     nextGrid.set(grid);
+    nvx.set(vx);
+    nvy.set(vy);
 
-    // Determine iteration order based on gravity
     const goDown = gravityY >= 0;
     const goRight = gravityX >= 0;
 
     const yStart = goDown ? rows - 1 : 0;
-    const yEnd = goDown ? -1 : rows;
-    const yStep = goDown ? -1 : 1;
+    const yEnd   = goDown ? -1 : rows;
+    const yStep  = goDown ? -1 : 1;
 
     const xStart = goRight ? cols - 1 : 0;
-    const xEnd = goRight ? -1 : cols;
-    const xStep = goRight ? -1 : 1;
+    const xEnd   = goRight ? -1 : cols;
+    const xStep  = goRight ? -1 : 1;
 
-    // Normalize gravity to get primary and secondary move directions
     const mag = Math.sqrt(gravityX * gravityX + gravityY * gravityY) || 1;
     const gx = gravityX / mag;
     const gy = gravityY / mag;
+    const dx = Math.round(gx);
+    const dy = Math.round(gy);
+    // Perpendiculars
+    const px1 = -dy, py1 = dx;
+    const px2 = dy,  py2 = -dx;
 
     for (let y = yStart; y !== yEnd; y += yStep) {
       for (let x = xStart; x !== xEnd; x += xStep) {
         const i = idx(x, y);
-        if (grid[i] === EMPTY) continue;
-        const color = grid[i];
+        const cell = grid[i];
+        if (cell === EMPTY) continue;
 
-        // Primary fall direction (rounded gravity)
-        const dx = Math.round(gx);
-        const dy = Math.round(gy);
+        const type = matType(cell);
 
-        const nx1 = x + dx;
-        const ny1 = y + dy;
-
-        if (inBounds(nx1, ny1) && nextGrid[idx(nx1, ny1)] === EMPTY) {
-          nextGrid[idx(nx1, ny1)] = color;
-          nextGrid[i] = EMPTY;
-          continue;
+        // --- Apply velocity first ---
+        if (isMovable(cell) && (vx[i] !== 0 || vy[i] !== 0)) {
+          const tvx = vx[i];
+          const tvy = vy[i];
+          const tx = x + Math.round(tvx);
+          const ty = y + Math.round(tvy);
+          if (inBounds(tx, ty) && nextGrid[idx(tx, ty)] === EMPTY) {
+            const ni = idx(tx, ty);
+            nextGrid[ni] = cell;
+            nextGrid[i] = EMPTY;
+            nvx[ni] = tvx * 0.8;
+            nvy[ni] = tvy * 0.8;
+            nvx[i] = 0;
+            nvy[i] = 0;
+            continue;
+          } else {
+            // Velocity blocked, dampen heavily
+            nvx[i] = tvx * 0.3;
+            nvy[i] = tvy * 0.3;
+            if (Math.abs(nvx[i]) < 0.1) nvx[i] = 0;
+            if (Math.abs(nvy[i]) < 0.1) nvy[i] = 0;
+          }
         }
 
-        // Slide sideways — perpendicular to gravity
-        // Two perpendicular candidates
-        const px1 = -dy, py1 = dx;   // perp 1
-        const px2 = dy,  py2 = -dx;  // perp 2
-
-        const s1x = x + dx + px1, s1y = y + dy + py1;
-        const s2x = x + dx + px2, s2y = y + dy + py2;
-
-        const can1 = inBounds(s1x, s1y) && nextGrid[idx(s1x, s1y)] === EMPTY;
-        const can2 = inBounds(s2x, s2y) && nextGrid[idx(s2x, s2y)] === EMPTY;
-
-        if (can1 && can2) {
-          // Bias toward gravity's lateral component
-          const dot1 = px1 * gx + py1 * gy;
-          const dot2 = px2 * gx + py2 * gy;
-          const pick = dot1 > dot2 ? (Math.random() < 0.7) :
-                       dot2 > dot1 ? (Math.random() > 0.7) :
-                       (Math.random() < 0.5);
-          if (pick) {
-            nextGrid[idx(s1x, s1y)] = color;
-          } else {
-            nextGrid[idx(s2x, s2y)] = color;
-          }
-          nextGrid[i] = EMPTY;
-        } else if (can1) {
-          nextGrid[idx(s1x, s1y)] = color;
-          nextGrid[i] = EMPTY;
-        } else if (can2) {
-          nextGrid[idx(s2x, s2y)] = color;
-          nextGrid[i] = EMPTY;
+        switch (type) {
+          case MAT_SAND:
+            updateSand(x, y, i, cell, dx, dy, px1, py1, px2, py2, gx, gy);
+            break;
+          case MAT_WATER:
+            updateWater(x, y, i, cell, dx, dy, px1, py1, px2, py2, gx, gy);
+            break;
+          case MAT_FIRE:
+            updateFire(x, y, i, cell, dx, dy, px1, py1, px2, py2);
+            break;
+          case MAT_WOOD:
+            updateWood(x, y, i, cell);
+            break;
+          case MAT_ICE:
+            updateIce(x, y, i, cell);
+            break;
+          // MAT_STONE: no update
         }
       }
     }
 
-    // Swap
-    const tmp = grid;
-    grid = nextGrid;
-    nextGrid = tmp;
+    // Swap buffers
+    let tmp = grid; grid = nextGrid; nextGrid = tmp;
+    tmp = vx; vx = nvx; nvx = tmp;
+    tmp = vy; vy = nvy; nvy = tmp;
   }
 
+  function updateSand(x, y, i, cell, dx, dy, px1, py1, px2, py2, gx, gy) {
+    const nx1 = x + dx, ny1 = y + dy;
+    if (inBounds(nx1, ny1)) {
+      const ti = idx(nx1, ny1);
+      if (nextGrid[ti] === EMPTY) {
+        nextGrid[ti] = cell; nextGrid[i] = EMPTY; return;
+      }
+      // Density swap: sand sinks through water
+      if (matType(nextGrid[ti]) === MAT_WATER) {
+        const w = nextGrid[ti];
+        nextGrid[ti] = cell; nextGrid[i] = w; return;
+      }
+    }
+
+    // Diagonal slide
+    const s1x = x + dx + px1, s1y = y + dy + py1;
+    const s2x = x + dx + px2, s2y = y + dy + py2;
+    const can1 = inBounds(s1x, s1y) && (nextGrid[idx(s1x, s1y)] === EMPTY || matType(nextGrid[idx(s1x, s1y)]) === MAT_WATER);
+    const can2 = inBounds(s2x, s2y) && (nextGrid[idx(s2x, s2y)] === EMPTY || matType(nextGrid[idx(s2x, s2y)]) === MAT_WATER);
+
+    let target = -1;
+    if (can1 && can2) {
+      const dot1 = px1 * gx + py1 * gy;
+      const dot2 = px2 * gx + py2 * gy;
+      const pick = dot1 > dot2 ? (Math.random() < 0.7) :
+                   dot2 > dot1 ? (Math.random() > 0.7) :
+                   (Math.random() < 0.5);
+      target = pick ? idx(s1x, s1y) : idx(s2x, s2y);
+    } else if (can1) {
+      target = idx(s1x, s1y);
+    } else if (can2) {
+      target = idx(s2x, s2y);
+    }
+
+    if (target >= 0) {
+      const existing = nextGrid[target];
+      nextGrid[target] = cell;
+      nextGrid[i] = (existing !== EMPTY) ? existing : EMPTY; // swap with water if present
+    }
+  }
+
+  function updateWater(x, y, i, cell, dx, dy, px1, py1, px2, py2, gx, gy) {
+    // Fall straight down (in gravity direction)
+    const nx1 = x + dx, ny1 = y + dy;
+    if (inBounds(nx1, ny1) && nextGrid[idx(nx1, ny1)] === EMPTY) {
+      nextGrid[idx(nx1, ny1)] = cell; nextGrid[i] = EMPTY; return;
+    }
+
+    // Diagonal
+    const s1x = x + dx + px1, s1y = y + dy + py1;
+    const s2x = x + dx + px2, s2y = y + dy + py2;
+    const can1 = inBounds(s1x, s1y) && nextGrid[idx(s1x, s1y)] === EMPTY;
+    const can2 = inBounds(s2x, s2y) && nextGrid[idx(s2x, s2y)] === EMPTY;
+
+    if (can1 && can2) {
+      const pick = Math.random() < 0.5;
+      const ti = pick ? idx(s1x, s1y) : idx(s2x, s2y);
+      nextGrid[ti] = cell; nextGrid[i] = EMPTY; return;
+    } else if (can1) {
+      nextGrid[idx(s1x, s1y)] = cell; nextGrid[i] = EMPTY; return;
+    } else if (can2) {
+      nextGrid[idx(s2x, s2y)] = cell; nextGrid[i] = EMPTY; return;
+    }
+
+    // Lateral spread: try moving 1-3 cells along perpendicular
+    const spread = 1 + Math.floor(Math.random() * 3);
+    const dir = Math.random() < 0.5 ? 1 : -1;
+    for (let s = 1; s <= spread; s++) {
+      const lx = x + px1 * s * dir;
+      const ly = y + py1 * s * dir;
+      if (!inBounds(lx, ly)) break;
+      if (nextGrid[idx(lx, ly)] !== EMPTY) break;
+      if (s === spread || !inBounds(lx + px1 * dir, ly + py1 * dir) || nextGrid[idx(lx + px1 * dir, ly + py1 * dir)] !== EMPTY) {
+        nextGrid[idx(lx, ly)] = cell;
+        nextGrid[i] = EMPTY;
+        return;
+      }
+    }
+    // Try other direction
+    for (let s = 1; s <= spread; s++) {
+      const lx = x + px1 * s * (-dir);
+      const ly = y + py1 * s * (-dir);
+      if (!inBounds(lx, ly)) break;
+      if (nextGrid[idx(lx, ly)] !== EMPTY) break;
+      if (s === spread) {
+        nextGrid[idx(lx, ly)] = cell;
+        nextGrid[i] = EMPTY;
+        return;
+      }
+    }
+  }
+
+  function updateFire(x, y, i, cell, dx, dy, px1, py1, px2, py2) {
+    const lifetime = matVariant(cell);
+
+    // Decay lifetime
+    if (lifetime <= 0) {
+      nextGrid[i] = EMPTY;
+      return;
+    }
+    const newCell = makeCell(MAT_FIRE, lifetime - 1);
+
+    // Check neighbors for interactions
+    for (let ox = -1; ox <= 1; ox++) {
+      for (let oy = -1; oy <= 1; oy++) {
+        if (ox === 0 && oy === 0) continue;
+        const nx = x + ox, ny = y + oy;
+        if (!inBounds(nx, ny)) continue;
+        const ni = idx(nx, ny);
+        const neighbor = nextGrid[ni];
+        // Ignite wood (3% per frame)
+        if (matType(neighbor) === MAT_WOOD && Math.random() < 0.03) {
+          nextGrid[ni] = makeCell(MAT_FIRE, 15);
+        }
+        // Melt ice (5% per frame)
+        if (matType(neighbor) === MAT_ICE && Math.random() < 0.05) {
+          nextGrid[ni] = makeCell(MAT_WATER, Math.floor(Math.random() * 4));
+        }
+      }
+    }
+
+    // Rise against gravity with lateral jitter
+    const ux = -dx, uy = -dy; // opposite gravity = up
+    const jx = Math.random() < 0.3 ? (Math.random() < 0.5 ? px1 : px2) : 0;
+    const jy = Math.random() < 0.3 ? (Math.random() < 0.5 ? py1 : py2) : 0;
+    const rx = x + ux + jx, ry = y + uy + jy;
+    if (inBounds(rx, ry) && nextGrid[idx(rx, ry)] === EMPTY) {
+      nextGrid[idx(rx, ry)] = newCell;
+      nextGrid[i] = EMPTY;
+      return;
+    }
+    // Try just up
+    if (inBounds(x + ux, y + uy) && nextGrid[idx(x + ux, y + uy)] === EMPTY) {
+      nextGrid[idx(x + ux, y + uy)] = newCell;
+      nextGrid[i] = EMPTY;
+      return;
+    }
+    // Stay in place but still decay
+    nextGrid[i] = newCell;
+  }
+
+  function updateWood(x, y, i, cell) {
+    // Wood is immovable — interactions handled by fire's update
+  }
+
+  function updateIce(x, y, i, cell) {
+    // Ice is immovable — melting handled by fire's update
+  }
+
+  // --- Drawing ---
   function draw() {
-    const imgData = ctx.createImageData(cols, rows);
     const d = imgData.data;
 
     for (let y = 0; y < rows; y++) {
       for (let x = 0; x < cols; x++) {
         const i = idx(x, y);
         const pi = i * 4;
-        if (grid[i] !== EMPTY) {
-          const c = SAND_COLORS[(grid[i] - 1) % SAND_COLORS.length];
-          d[pi] = c[0];
-          d[pi + 1] = c[1];
-          d[pi + 2] = c[2];
-          d[pi + 3] = 255;
+        const cell = grid[i];
+        if (cell !== EMPTY) {
+          const c = getCellColor(cell);
+          if (c) {
+            d[pi] = c[0]; d[pi + 1] = c[1]; d[pi + 2] = c[2]; d[pi + 3] = 255;
+          }
         } else {
-          // dark background gradient
           const t = y / rows;
-          d[pi] = Math.floor(26 + t * 8);
+          d[pi]     = Math.floor(26 + t * 8);
           d[pi + 1] = Math.floor(26 + t * 4);
           d[pi + 2] = Math.floor(46 + t * 12);
           d[pi + 3] = 255;
@@ -186,116 +482,266 @@
 
     ctx.putImageData(imgData, 0, 0);
 
-    // Draw tilt indicator
+    // Tilt indicator
     if (orientationEnabled) {
       ctx.save();
-      const cx = cols - 18;
-      const cy = 18;
+      const cx = cols - 18, cy = 18;
       ctx.strokeStyle = 'rgba(255,255,255,0.25)';
       ctx.lineWidth = 1;
       ctx.beginPath();
       ctx.arc(cx, cy, 10, 0, Math.PI * 2);
       ctx.stroke();
-      // Arrow in gravity direction
       ctx.strokeStyle = 'rgba(224,199,122,0.6)';
       ctx.beginPath();
       ctx.moveTo(cx, cy);
-      const mag = Math.sqrt(gravityX * gravityX + gravityY * gravityY) || 1;
-      ctx.lineTo(cx + (gravityX / mag) * 8, cy + (gravityY / mag) * 8);
+      const m = Math.sqrt(gravityX * gravityX + gravityY * gravityY) || 1;
+      ctx.lineTo(cx + (gravityX / m) * 8, cy + (gravityY / m) * 8);
       ctx.stroke();
       ctx.restore();
     }
   }
 
+  // --- Fling gesture ---
+  function recordPointerPos(e) {
+    const gx = Math.floor(e.clientX / SCALE);
+    const gy = Math.floor(e.clientY / SCALE);
+    pointerHistory.push({ x: gx, y: gy, t: performance.now() });
+    if (pointerHistory.length > 5) pointerHistory.shift();
+  }
+
+  function computeFlingVelocity() {
+    if (pointerHistory.length < 2) return null;
+    const now = performance.now();
+    // Filter to recent entries (last 100ms)
+    const recent = pointerHistory.filter(p => now - p.t < 150);
+    if (recent.length < 2) return null;
+    const first = recent[0];
+    const last = recent[recent.length - 1];
+    const dt = (last.t - first.t) / 1000; // seconds
+    if (dt < 0.01) return null;
+    const fvx = (last.x - first.x) / dt / 60; // pixels per frame (at 60fps)
+    const fvy = (last.y - first.y) / dt / 60;
+    const speed = Math.sqrt(fvx * fvx + fvy * fvy);
+    if (speed < 0.5) return null; // threshold
+    // Cap velocity
+    const cap = 5;
+    const scale = speed > cap ? cap / speed : 1;
+    return { vx: fvx * scale, vy: fvy * scale };
+  }
+
+  function applyFling(cx, cy, flingVx, flingVy, radius) {
+    const r = Math.floor(radius / SCALE);
+    for (let ox = -r; ox <= r; ox++) {
+      for (let oy = -r; oy <= r; oy++) {
+        if (ox * ox + oy * oy > r * r) continue;
+        const px = cx + ox, py = cy + oy;
+        if (!inBounds(px, py)) continue;
+        const pi = idx(px, py);
+        if (grid[pi] !== EMPTY && isMovable(grid[pi])) {
+          vx[pi] += flingVx;
+          vy[pi] += flingVy;
+        }
+      }
+    }
+  }
+
+  // --- Pinch gesture ---
+  function getPinchDist() {
+    if (activePointers.size < 2) return 0;
+    const pts = Array.from(activePointers.values());
+    const ddx = pts[1].x - pts[0].x;
+    const ddy = pts[1].y - pts[0].y;
+    return Math.sqrt(ddx * ddx + ddy * ddy);
+  }
+
+  function getPinchMid() {
+    const pts = Array.from(activePointers.values());
+    return {
+      x: Math.floor((pts[0].x + pts[1].x) / 2 / SCALE),
+      y: Math.floor((pts[0].y + pts[1].y) / 2 / SCALE),
+    };
+  }
+
+  function spawnBurst(cx, cy) {
+    const r = 8;
+    for (let ox = -r; ox <= r; ox++) {
+      for (let oy = -r; oy <= r; oy++) {
+        if (ox * ox + oy * oy > r * r) continue;
+        const px = cx + ox, py = cy + oy;
+        if (!inBounds(px, py)) continue;
+        if (grid[idx(px, py)] !== EMPTY) continue;
+        if (Math.random() < 0.5) {
+          const variant = activeMaterial === MAT_FIRE ? 15 :
+                          activeMaterial === MAT_SAND ? Math.floor(Math.random() * 6) :
+                          Math.floor(Math.random() * 4);
+          grid[idx(px, py)] = makeCell(activeMaterial, variant);
+        }
+      }
+    }
+  }
+
+  function eraseRadius(cx, cy) {
+    const r = 10;
+    for (let ox = -r; ox <= r; ox++) {
+      for (let oy = -r; oy <= r; oy++) {
+        if (ox * ox + oy * oy > r * r) continue;
+        const px = cx + ox, py = cy + oy;
+        if (inBounds(px, py)) {
+          grid[idx(px, py)] = EMPTY;
+          vx[idx(px, py)] = 0;
+          vy[idx(px, py)] = 0;
+        }
+      }
+    }
+  }
+
+  // --- Shake / Explode ---
+  function explodeAll() {
+    const cx = cols / 2, cy = rows / 2;
+    for (let y = 0; y < rows; y++) {
+      for (let x = 0; x < cols; x++) {
+        const i = idx(x, y);
+        if (grid[i] !== EMPTY && isMovable(grid[i])) {
+          const ddx = x - cx, ddy = y - cy;
+          const dist = Math.sqrt(ddx * ddx + ddy * ddy) || 1;
+          vx[i] += (ddx / dist) * 3;
+          vy[i] += (ddy / dist) * 3;
+        }
+      }
+    }
+  }
+
+  // --- Main loop ---
   function loop() {
-    if (pointerDown) {
-      spawnSand(pointerX, pointerY, 12);
+    if (pointerDown && !isPinching) {
+      spawnMaterial(pointerX, pointerY, 12);
     }
 
     update();
-    update(); // double-step for snappier feel
+    update(); // double-step
     draw();
     requestAnimationFrame(loop);
   }
 
   // --- Pointer events ---
-  function getGridPos(e) {
-    const touch = e.touches ? e.touches[0] : e;
-    return [
-      Math.floor(touch.clientX / SCALE),
-      Math.floor(touch.clientY / SCALE)
-    ];
-  }
-
   canvas.addEventListener('pointerdown', e => {
+    activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (activePointers.size >= 2) {
+      isPinching = true;
+      lastPinchDist = getPinchDist();
+      pointerDown = false;
+      return;
+    }
     pointerDown = true;
-    [pointerX, pointerY] = getGridPos(e);
+    pointerX = Math.floor(e.clientX / SCALE);
+    pointerY = Math.floor(e.clientY / SCALE);
+    pointerHistory = [];
+    recordPointerPos(e);
   });
-  canvas.addEventListener('pointermove', e => {
-    if (pointerDown) [pointerX, pointerY] = getGridPos(e);
-  });
-  canvas.addEventListener('pointerup', () => pointerDown = false);
-  canvas.addEventListener('pointercancel', () => pointerDown = false);
 
-  // --- Device motion (accelerometer) ---
-  // Uses accelerationIncludingGravity for full 360° support (no gimbal lock).
-  //
-  // iOS and Android have opposite sign conventions:
-  //   Android (reaction force): upright → y=+9.81, tilted right → x=-9.81
-  //   iOS (gravity force):      upright → y=-9.81, tilted right → x=+9.81
-  //
-  // Screen gravity mapping (screen: +x=right, +y=down):
-  //   Android: gx = -a.x/G, gy = a.y/G
-  //   iOS:     gx = a.x/G,  gy = -a.y/G
-  //   (Equivalent: iOS just negates both a.x and a.y vs Android)
-  //
-  // We auto-detect: on first reading, if a.y > 0, assume Android convention;
-  // if a.y < 0, assume iOS convention. This works because most users start
-  // with phone roughly upright where |a.y| dominates.
-  let accelSign = 0; // +1 for Android-style, -1 for iOS-style, 0 = not yet detected
+  canvas.addEventListener('pointermove', e => {
+    if (activePointers.has(e.pointerId)) {
+      activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    }
+
+    if (isPinching && activePointers.size >= 2) {
+      const dist = getPinchDist();
+      const delta = dist - lastPinchDist;
+      const mid = getPinchMid();
+      if (delta < -3) {
+        spawnBurst(mid.x, mid.y);
+      } else if (delta > 3) {
+        eraseRadius(mid.x, mid.y);
+      }
+      lastPinchDist = dist;
+      e.stopPropagation();
+      return;
+    }
+
+    if (pointerDown) {
+      pointerX = Math.floor(e.clientX / SCALE);
+      pointerY = Math.floor(e.clientY / SCALE);
+      recordPointerPos(e);
+    }
+  });
+
+  canvas.addEventListener('pointerup', e => {
+    // Fling on release
+    if (!isPinching && pointerDown) {
+      const fling = computeFlingVelocity();
+      if (fling) {
+        applyFling(pointerX, pointerY, fling.vx, fling.vy, 25);
+      }
+    }
+    activePointers.delete(e.pointerId);
+    if (activePointers.size < 2) isPinching = false;
+    pointerDown = false;
+    pointerHistory = [];
+  });
+
+  canvas.addEventListener('pointercancel', e => {
+    activePointers.delete(e.pointerId);
+    if (activePointers.size < 2) isPinching = false;
+    pointerDown = false;
+    pointerHistory = [];
+  });
+
+  // --- Device motion ---
+  let accelSign = 0;
+  let prevAx = 0, prevAy = 0;
 
   function handleMotion(e) {
     const a = e.accelerationIncludingGravity;
     if (!a || a.x == null || a.y == null) return;
 
-    // Auto-detect platform convention from first substantial reading
+    // Auto-detect platform convention
     if (accelSign === 0) {
-      const mag = Math.sqrt(a.x * a.x + a.y * a.y + (a.z || 0) * (a.z || 0));
-      if (mag > 5) {
-        // Most people start with phone upright, so |a.y| should dominate.
-        // Android: a.y > 0 when upright. iOS: a.y < 0 when upright.
+      const m = Math.sqrt(a.x * a.x + a.y * a.y + (a.z || 0) * (a.z || 0));
+      if (m > 5) {
         accelSign = a.y > 0 ? 1 : -1;
       }
       return;
     }
 
-    // Normalize to Android convention (a.y positive when upright)
     const ax = accelSign * a.x;
     const ay = accelSign * a.y;
 
-    // Map to screen gravity: gx = -ax/G (right is positive), gy = ay/G (down is positive)
-    // Wait — with Android convention:
-    //   Upright: ay=+9.81 → gy = 9.81/9.81 = 1 (down) ✓
-    //   Tilted right: ax=-9.81 → gx = -(-9.81)/9.81 = 1 (right) ✓
-    //   Upside down: ay=-9.81 → gy = -9.81/9.81 = -1 (up) ✓
-    //   Tilted left: ax=+9.81 → gx = -(9.81)/9.81 = -1 (left) ✓
+    // Gravity mapping
     const rawGx = -ax / 9.81;
     const rawGy = ay / 9.81;
 
-    // Smooth for nice feel
     const s = 0.25;
     gravityX = gravityX * (1 - s) + rawGx * s;
     gravityY = gravityY * (1 - s) + rawGy * s;
 
-    // Ensure there's always *some* gravity so grains don't freeze
-    const mag = Math.sqrt(gravityX * gravityX + gravityY * gravityY);
-    if (mag < 0.1) {
-      const scale = 0.1 / (mag || 0.01);
-      gravityX *= scale;
-      gravityY *= scale;
+    const m = Math.sqrt(gravityX * gravityX + gravityY * gravityY);
+    if (m < 0.1) {
+      const sc = 0.1 / (m || 0.01);
+      gravityX *= sc;
+      gravityY *= sc;
     }
-
     orientationEnabled = true;
+
+    // --- Shake detection (jerk) ---
+    const now = performance.now();
+    if (now < shakeCooldown) { prevAx = ax; prevAy = ay; return; }
+
+    const jerkX = ax - prevAx;
+    const jerkY = ay - prevAy;
+    const jerk = Math.sqrt(jerkX * jerkX + jerkY * jerkY);
+    prevAx = ax;
+    prevAy = ay;
+
+    if (jerk > 25) {
+      jerkTimes.push(now);
+      // Keep only last 500ms
+      jerkTimes = jerkTimes.filter(t => now - t < 500);
+      if (jerkTimes.length >= 3) {
+        explodeAll();
+        jerkTimes = [];
+        shakeCooldown = now + 1000;
+      }
+    }
   }
 
   // --- Start ---
@@ -303,8 +749,6 @@
   prompt.addEventListener('click', async () => {
     prompt.style.display = 'none';
 
-    // Use devicemotion (accelerometer — full 360°, no gimbal lock)
-    // On iOS 13+ we need explicit permission
     if (typeof DeviceMotionEvent !== 'undefined' &&
         typeof DeviceMotionEvent.requestPermission === 'function') {
       try {
@@ -319,15 +763,23 @@
       window.addEventListener('devicemotion', handleMotion);
     }
 
-    // Also support keyboard for desktop testing
     document.addEventListener('keydown', e => {
       const speed = 0.3;
-      if (e.key === 'ArrowLeft') gravityX = Math.max(-1, gravityX - speed);
+      if (e.key === 'ArrowLeft')  gravityX = Math.max(-1, gravityX - speed);
       if (e.key === 'ArrowRight') gravityX = Math.min(1, gravityX + speed);
-      if (e.key === 'ArrowUp') gravityY = Math.max(-1, gravityY - speed);
-      if (e.key === 'ArrowDown') gravityY = Math.min(1, gravityY + speed);
-      if (e.key === 'c') { grid.fill(EMPTY); } // clear
+      if (e.key === 'ArrowUp')    gravityY = Math.max(-1, gravityY - speed);
+      if (e.key === 'ArrowDown')  gravityY = Math.min(1, gravityY + speed);
+      if (e.key === 'c') { grid.fill(EMPTY); vx.fill(0); vy.fill(0); }
       orientationEnabled = true;
+
+      // Number keys 1-6 for material selection
+      const num = parseInt(e.key);
+      if (num >= 1 && num <= 6) {
+        activeMaterial = MATERIALS[num - 1].type;
+        toolbar.querySelectorAll('.mat-btn').forEach((b, i) => {
+          b.classList.toggle('active', i === num - 1);
+        });
+      }
     });
   });
 
