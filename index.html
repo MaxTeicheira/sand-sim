@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Sand Sim</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #1a1a2e; touch-action: none; }
+  canvas { display: block; width: 100%; height: 100%; image-rendering: pixelated; }
+  #prompt {
+    position: fixed; top: 0; left: 0; width: 100%; height: 100%;
+    display: flex; align-items: center; justify-content: center;
+    background: rgba(0,0,0,0.7); z-index: 10; color: #e0c77a;
+    font-family: system-ui, sans-serif; font-size: 1.3rem; text-align: center;
+    padding: 2rem; cursor: pointer;
+  }
+  #prompt span { background: rgba(255,255,255,0.1); padding: 1.2rem 2rem; border-radius: 12px; }
+</style>
+</head>
+<body>
+<div id="prompt"><span>Tap to start<br><small style="opacity:0.6">Tilt your phone to change gravity direction</small></span></div>
+<canvas id="c"></canvas>
+<script>
+(() => {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+
+  // --- Grid setup ---
+  const SCALE = 3;
+  let cols, rows;
+  let grid, nextGrid;
+  let gravityX = 0;
+  let gravityY = 1;
+  let pointerDown = false;
+  let pointerX = 0, pointerY = 0;
+  let orientationEnabled = false;
+
+  const EMPTY = 0;
+  const SAND_COLORS = [
+    [224, 199, 122],
+    [210, 180, 100],
+    [235, 210, 140],
+    [200, 170, 90],
+    [240, 220, 155],
+    [190, 160, 85],
+  ];
+
+  function resize() {
+    canvas.width = Math.floor(window.innerWidth / SCALE);
+    canvas.height = Math.floor(window.innerHeight / SCALE);
+    cols = canvas.width;
+    rows = canvas.height;
+    const oldGrid = grid;
+    grid = new Uint8Array(cols * rows);
+    nextGrid = new Uint8Array(cols * rows);
+    if (oldGrid) {
+      const copyW = Math.min(cols, Math.floor(oldGrid.length / rows) || cols);
+      // best effort copy — just keep existing sand
+    }
+  }
+
+  function idx(x, y) { return y * cols + x; }
+  function inBounds(x, y) { return x >= 0 && x < cols && y >= 0 && y < rows; }
+  function isEmpty(x, y) { return inBounds(x, y) && grid[idx(x, y)] === EMPTY; }
+  function get(x, y) { return inBounds(x, y) ? grid[idx(x, y)] : 1; }
+
+  function spawnSand(cx, cy, radius) {
+    const r = Math.floor(radius / SCALE);
+    for (let dx = -r; dx <= r; dx++) {
+      for (let dy = -r; dy <= r; dy++) {
+        if (dx * dx + dy * dy > r * r) continue;
+        const x = cx + dx;
+        const y = cy + dy;
+        if (inBounds(x, y) && grid[idx(x, y)] === EMPTY && Math.random() < 0.4) {
+          grid[idx(x, y)] = 1 + Math.floor(Math.random() * SAND_COLORS.length);
+        }
+      }
+    }
+  }
+
+  function update() {
+    nextGrid.set(grid);
+
+    // Determine iteration order based on gravity
+    const goDown = gravityY >= 0;
+    const goRight = gravityX >= 0;
+
+    const yStart = goDown ? rows - 1 : 0;
+    const yEnd = goDown ? -1 : rows;
+    const yStep = goDown ? -1 : 1;
+
+    const xStart = goRight ? cols - 1 : 0;
+    const xEnd = goRight ? -1 : cols;
+    const xStep = goRight ? -1 : 1;
+
+    // Normalize gravity to get primary and secondary move directions
+    const mag = Math.sqrt(gravityX * gravityX + gravityY * gravityY) || 1;
+    const gx = gravityX / mag;
+    const gy = gravityY / mag;
+
+    for (let y = yStart; y !== yEnd; y += yStep) {
+      for (let x = xStart; x !== xEnd; x += xStep) {
+        const i = idx(x, y);
+        if (grid[i] === EMPTY) continue;
+        const color = grid[i];
+
+        // Primary fall direction (rounded gravity)
+        const dx = Math.round(gx);
+        const dy = Math.round(gy);
+
+        const nx1 = x + dx;
+        const ny1 = y + dy;
+
+        if (inBounds(nx1, ny1) && nextGrid[idx(nx1, ny1)] === EMPTY) {
+          nextGrid[idx(nx1, ny1)] = color;
+          nextGrid[i] = EMPTY;
+          continue;
+        }
+
+        // Slide sideways — perpendicular to gravity
+        // Two perpendicular candidates
+        const px1 = -dy, py1 = dx;   // perp 1
+        const px2 = dy,  py2 = -dx;  // perp 2
+
+        const s1x = x + dx + px1, s1y = y + dy + py1;
+        const s2x = x + dx + px2, s2y = y + dy + py2;
+
+        const can1 = inBounds(s1x, s1y) && nextGrid[idx(s1x, s1y)] === EMPTY;
+        const can2 = inBounds(s2x, s2y) && nextGrid[idx(s2x, s2y)] === EMPTY;
+
+        if (can1 && can2) {
+          // Bias toward gravity's lateral component
+          const dot1 = px1 * gx + py1 * gy;
+          const dot2 = px2 * gx + py2 * gy;
+          const pick = dot1 > dot2 ? (Math.random() < 0.7) :
+                       dot2 > dot1 ? (Math.random() > 0.7) :
+                       (Math.random() < 0.5);
+          if (pick) {
+            nextGrid[idx(s1x, s1y)] = color;
+          } else {
+            nextGrid[idx(s2x, s2y)] = color;
+          }
+          nextGrid[i] = EMPTY;
+        } else if (can1) {
+          nextGrid[idx(s1x, s1y)] = color;
+          nextGrid[i] = EMPTY;
+        } else if (can2) {
+          nextGrid[idx(s2x, s2y)] = color;
+          nextGrid[i] = EMPTY;
+        }
+      }
+    }
+
+    // Swap
+    const tmp = grid;
+    grid = nextGrid;
+    nextGrid = tmp;
+  }
+
+  function draw() {
+    const imgData = ctx.createImageData(cols, rows);
+    const d = imgData.data;
+
+    for (let y = 0; y < rows; y++) {
+      for (let x = 0; x < cols; x++) {
+        const i = idx(x, y);
+        const pi = i * 4;
+        if (grid[i] !== EMPTY) {
+          const c = SAND_COLORS[(grid[i] - 1) % SAND_COLORS.length];
+          d[pi] = c[0];
+          d[pi + 1] = c[1];
+          d[pi + 2] = c[2];
+          d[pi + 3] = 255;
+        } else {
+          // dark background gradient
+          const t = y / rows;
+          d[pi] = Math.floor(26 + t * 8);
+          d[pi + 1] = Math.floor(26 + t * 4);
+          d[pi + 2] = Math.floor(46 + t * 12);
+          d[pi + 3] = 255;
+        }
+      }
+    }
+
+    ctx.putImageData(imgData, 0, 0);
+
+    // Draw tilt indicator
+    if (orientationEnabled) {
+      ctx.save();
+      const cx = cols - 18;
+      const cy = 18;
+      ctx.strokeStyle = 'rgba(255,255,255,0.25)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.arc(cx, cy, 10, 0, Math.PI * 2);
+      ctx.stroke();
+      // Arrow in gravity direction
+      ctx.strokeStyle = 'rgba(224,199,122,0.6)';
+      ctx.beginPath();
+      ctx.moveTo(cx, cy);
+      const mag = Math.sqrt(gravityX * gravityX + gravityY * gravityY) || 1;
+      ctx.lineTo(cx + (gravityX / mag) * 8, cy + (gravityY / mag) * 8);
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  function loop() {
+    if (pointerDown) {
+      spawnSand(pointerX, pointerY, 12);
+    }
+
+    update();
+    update(); // double-step for snappier feel
+    draw();
+    requestAnimationFrame(loop);
+  }
+
+  // --- Pointer events ---
+  function getGridPos(e) {
+    const touch = e.touches ? e.touches[0] : e;
+    return [
+      Math.floor(touch.clientX / SCALE),
+      Math.floor(touch.clientY / SCALE)
+    ];
+  }
+
+  canvas.addEventListener('pointerdown', e => {
+    pointerDown = true;
+    [pointerX, pointerY] = getGridPos(e);
+  });
+  canvas.addEventListener('pointermove', e => {
+    if (pointerDown) [pointerX, pointerY] = getGridPos(e);
+  });
+  canvas.addEventListener('pointerup', () => pointerDown = false);
+  canvas.addEventListener('pointercancel', () => pointerDown = false);
+
+  // --- Device orientation ---
+  function handleOrientation(e) {
+    // gamma: left/right tilt (-90 to 90)
+    // beta: front/back tilt (-180 to 180)
+    const gamma = e.gamma || 0; // left/right
+    const beta = e.beta || 0;   // front/back
+
+    // Clamp and normalize
+    const clampedGamma = Math.max(-45, Math.min(45, gamma)) / 45;
+    const clampedBeta = Math.max(-45, Math.min(45, beta)) / 45;
+
+    gravityX = clampedGamma;
+    gravityY = Math.max(0.15, clampedBeta); // always some downward pull minimum
+
+    orientationEnabled = true;
+  }
+
+  // --- Start ---
+  const prompt = document.getElementById('prompt');
+  prompt.addEventListener('click', async () => {
+    prompt.style.display = 'none';
+
+    // Request orientation permission (required on iOS 13+)
+    if (typeof DeviceOrientationEvent !== 'undefined' &&
+        typeof DeviceOrientationEvent.requestPermission === 'function') {
+      try {
+        const perm = await DeviceOrientationEvent.requestPermission();
+        if (perm === 'granted') {
+          window.addEventListener('deviceorientation', handleOrientation);
+        }
+      } catch (err) {
+        console.log('Orientation permission denied', err);
+      }
+    } else if ('DeviceOrientationEvent' in window) {
+      window.addEventListener('deviceorientation', handleOrientation);
+    }
+
+    // Also support keyboard for desktop testing
+    document.addEventListener('keydown', e => {
+      const speed = 0.3;
+      if (e.key === 'ArrowLeft') gravityX = Math.max(-1, gravityX - speed);
+      if (e.key === 'ArrowRight') gravityX = Math.min(1, gravityX + speed);
+      if (e.key === 'ArrowUp') gravityY = Math.max(0.15, gravityY - speed);
+      if (e.key === 'ArrowDown') gravityY = Math.min(1, gravityY + speed);
+      if (e.key === 'c') { grid.fill(EMPTY); } // clear
+      orientationEnabled = true;
+    });
+  });
+
+  window.addEventListener('resize', resize);
+  resize();
+  loop();
+})();
+</script>
+</body>
+</html>
