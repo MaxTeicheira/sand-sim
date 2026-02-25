@@ -237,28 +237,62 @@
   canvas.addEventListener('pointerup', () => pointerDown = false);
   canvas.addEventListener('pointercancel', () => pointerDown = false);
 
-  // --- Device orientation ---
-  function handleOrientation(e) {
-    const alpha = (e.alpha || 0) * Math.PI / 180;
-    const beta  = (e.beta  || 0) * Math.PI / 180;
-    const gamma = (e.gamma || 0) * Math.PI / 180;
+  // --- Device motion (accelerometer) ---
+  // Uses accelerationIncludingGravity for full 360° support (no gimbal lock).
+  //
+  // iOS and Android have opposite sign conventions:
+  //   Android (reaction force): upright → y=+9.81, tilted right → x=-9.81
+  //   iOS (gravity force):      upright → y=-9.81, tilted right → x=+9.81
+  //
+  // Screen gravity mapping (screen: +x=right, +y=down):
+  //   Android: gx = -a.x/G, gy = a.y/G
+  //   iOS:     gx = a.x/G,  gy = -a.y/G
+  //   (Equivalent: iOS just negates both a.x and a.y vs Android)
+  //
+  // We auto-detect: on first reading, if a.y > 0, assume Android convention;
+  // if a.y < 0, assume iOS convention. This works because most users start
+  // with phone roughly upright where |a.y| dominates.
+  let accelSign = 0; // +1 for Android-style, -1 for iOS-style, 0 = not yet detected
 
-    // Compute real gravity vector projected onto the screen plane
-    // using the rotation defined by the Euler angles (ZXY convention).
-    // Earth gravity points down (0, 0, -1) in world frame.
-    // We want the x and y components of that vector in device frame.
-    const gx =  Math.sin(gamma) * Math.cos(beta) - Math.sin(beta) * Math.sin(alpha) * Math.cos(gamma);
-    const gy =  Math.sin(beta) * Math.cos(alpha);
+  function handleMotion(e) {
+    const a = e.accelerationIncludingGravity;
+    if (!a || a.x == null || a.y == null) return;
 
-    // Smooth it a bit for nice feel
-    const smoothing = 0.3;
-    gravityX = gravityX * (1 - smoothing) + gx * smoothing;
-    gravityY = gravityY * (1 - smoothing) + gy * smoothing;
+    // Auto-detect platform convention from first substantial reading
+    if (accelSign === 0) {
+      const mag = Math.sqrt(a.x * a.x + a.y * a.y + (a.z || 0) * (a.z || 0));
+      if (mag > 5) {
+        // Most people start with phone upright, so |a.y| should dominate.
+        // Android: a.y > 0 when upright. iOS: a.y < 0 when upright.
+        accelSign = a.y > 0 ? 1 : -1;
+      }
+      return;
+    }
+
+    // Normalize to Android convention (a.y positive when upright)
+    const ax = accelSign * a.x;
+    const ay = accelSign * a.y;
+
+    // Map to screen gravity: gx = -ax/G (right is positive), gy = ay/G (down is positive)
+    // Wait — with Android convention:
+    //   Upright: ay=+9.81 → gy = 9.81/9.81 = 1 (down) ✓
+    //   Tilted right: ax=-9.81 → gx = -(-9.81)/9.81 = 1 (right) ✓
+    //   Upside down: ay=-9.81 → gy = -9.81/9.81 = -1 (up) ✓
+    //   Tilted left: ax=+9.81 → gx = -(9.81)/9.81 = -1 (left) ✓
+    const rawGx = -ax / 9.81;
+    const rawGy = ay / 9.81;
+
+    // Smooth for nice feel
+    const s = 0.25;
+    gravityX = gravityX * (1 - s) + rawGx * s;
+    gravityY = gravityY * (1 - s) + rawGy * s;
 
     // Ensure there's always *some* gravity so grains don't freeze
     const mag = Math.sqrt(gravityX * gravityX + gravityY * gravityY);
     if (mag < 0.1) {
-      gravityY = gravityY < 0 ? -0.1 : 0.1;
+      const scale = 0.1 / (mag || 0.01);
+      gravityX *= scale;
+      gravityY *= scale;
     }
 
     orientationEnabled = true;
@@ -269,19 +303,20 @@
   prompt.addEventListener('click', async () => {
     prompt.style.display = 'none';
 
-    // Request orientation permission (required on iOS 13+)
-    if (typeof DeviceOrientationEvent !== 'undefined' &&
-        typeof DeviceOrientationEvent.requestPermission === 'function') {
+    // Use devicemotion (accelerometer — full 360°, no gimbal lock)
+    // On iOS 13+ we need explicit permission
+    if (typeof DeviceMotionEvent !== 'undefined' &&
+        typeof DeviceMotionEvent.requestPermission === 'function') {
       try {
-        const perm = await DeviceOrientationEvent.requestPermission();
+        const perm = await DeviceMotionEvent.requestPermission();
         if (perm === 'granted') {
-          window.addEventListener('deviceorientation', handleOrientation);
+          window.addEventListener('devicemotion', handleMotion);
         }
       } catch (err) {
-        console.log('Orientation permission denied', err);
+        console.log('Motion permission denied', err);
       }
-    } else if ('DeviceOrientationEvent' in window) {
-      window.addEventListener('deviceorientation', handleOrientation);
+    } else if ('DeviceMotionEvent' in window) {
+      window.addEventListener('devicemotion', handleMotion);
     }
 
     // Also support keyboard for desktop testing

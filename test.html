@@ -1,0 +1,476 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Sand Sim - Orientation Test</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { background: #111; color: #eee; font-family: system-ui, sans-serif; display: flex; height: 100vh; }
+  #left { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 20px; }
+  #right { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 20px; border-left: 1px solid #333; }
+  h3 { margin-bottom: 12px; color: #e0c77a; }
+  #phone-container { position: relative; width: 300px; height: 300px; }
+  #phone-canvas { width: 300px; height: 300px; }
+  #sand-canvas { width: 200px; height: 360px; image-rendering: pixelated; border: 2px solid #444; border-radius: 8px; }
+  #info { margin-top: 16px; font-size: 14px; line-height: 1.8; background: #1a1a2e; padding: 12px 16px; border-radius: 8px; min-width: 260px; }
+  #info .label { color: #888; }
+  #info .value { color: #e0c77a; font-family: monospace; }
+  #presets { margin-top: 16px; display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }
+  #presets button {
+    background: #1a1a2e; color: #e0c77a; border: 1px solid #333; padding: 6px 12px;
+    border-radius: 6px; cursor: pointer; font-size: 13px;
+  }
+  #presets button:hover { background: #2a2a4e; }
+  #presets button.active { border-color: #e0c77a; }
+  #test-results { margin-top: 16px; font-size: 13px; line-height: 1.6; max-width: 300px; }
+  .pass { color: #4caf50; }
+  .fail { color: #f44336; }
+</style>
+</head>
+<body>
+
+<div id="left">
+  <h3>Phone Orientation Simulator</h3>
+  <div id="phone-container">
+    <canvas id="phone-canvas" width="300" height="300"></canvas>
+  </div>
+  <p style="font-size:12px;color:#666;margin-top:8px;">Click and drag to rotate the phone</p>
+
+  <div id="presets">
+    <button data-angle="0" class="active">Upright (0°)</button>
+    <button data-angle="45">Tilted Right (45°)</button>
+    <button data-angle="90">Sideways (90°)</button>
+    <button data-angle="135">Tilted (135°)</button>
+    <button data-angle="180">Upside Down (180°)</button>
+    <button data-angle="225">Tilted (225°)</button>
+    <button data-angle="270">Sideways Left (270°)</button>
+    <button data-angle="315">Tilted (315°)</button>
+  </div>
+
+  <div id="platform-toggle" style="margin-top:12px;display:flex;gap:8px;justify-content:center;">
+    <button id="btn-ios" style="background:#2a4e2a;color:#4caf50;border:1px solid #4caf50;padding:6px 16px;border-radius:6px;cursor:pointer;">iOS</button>
+    <button id="btn-android" style="background:#1a1a2e;color:#888;border:1px solid #333;padding:6px 16px;border-radius:6px;cursor:pointer;">Android</button>
+  </div>
+
+  <div id="info">
+    <div><span class="label">Platform: </span><span class="value" id="v-platform">iOS</span></div>
+    <div><span class="label">Rotation: </span><span class="value" id="v-angle">0°</span></div>
+    <div><span class="label">Accel X: </span><span class="value" id="v-ax">0.00</span></div>
+    <div><span class="label">Accel Y: </span><span class="value" id="v-ay">-9.81</span></div>
+    <div><span class="label">Gravity X: </span><span class="value" id="v-gx">0.00</span></div>
+    <div><span class="label">Gravity Y: </span><span class="value" id="v-gy">1.00</span></div>
+    <div><span class="label">Sand Dir: </span><span class="value" id="v-dir">↓ Down</span></div>
+  </div>
+
+  <div id="test-results"></div>
+</div>
+
+<div id="right">
+  <h3>Sand Simulation Preview</h3>
+  <canvas id="sand-canvas" width="67" height="120"></canvas>
+  <p style="font-size:12px;color:#666;margin-top:8px;">Sand responds to simulated gravity</p>
+</div>
+
+<script>
+(() => {
+  // ====== GRAVITY COMPUTATION (matches main app index.html) ======
+  // Matches the logic in index.html exactly.
+  // Android convention: upright → {x:0, y:+9.81}, tilted right → {x:-9.81, y:0}
+  // iOS convention:     upright → {x:0, y:-9.81}, tilted right → {x:+9.81, y:0}
+  // iOS values = -1 * Android values.
+  //
+  // The main app normalizes to Android convention first (multiply by accelSign),
+  // then maps: gx = -ax/G, gy = ay/G
+  //
+  // Auto-detect: accelSign = (a.y > 0) ? +1 : -1
+
+  function accelToScreenGravity(ax, ay, platform) {
+    // Step 1: determine accelSign (like the main app auto-detect)
+    const accelSign = (platform === 'android') ? 1 : -1;
+    // Step 2: normalize to Android convention
+    const nax = accelSign * ax;
+    const nay = accelSign * ay;
+    // Step 3: map to screen gravity
+    return { x: -nax / 9.81, y: nay / 9.81 };
+  }
+
+  function simulateAccelAndroid(angleDeg) {
+    const rad = angleDeg * Math.PI / 180;
+    // Android reaction-force convention:
+    //   0° upright: reaction pushes up → y = +G
+    //   90° tilted right: reaction pushes left → x = -G
+    return { ax: -9.81 * Math.sin(rad), ay: 9.81 * Math.cos(rad) };
+  }
+
+  function simulateAccelIOS(angleDeg) {
+    const android = simulateAccelAndroid(angleDeg);
+    return { ax: -android.ax, ay: -android.ay };
+  }
+
+  let currentPlatform = 'ios';
+  function simulateAccel(angleDeg) {
+    return currentPlatform === 'ios' ? simulateAccelIOS(angleDeg) : simulateAccelAndroid(angleDeg);
+  }
+
+  // ====== PHONE VISUALIZER ======
+  const phoneCanvas = document.getElementById('phone-canvas');
+  const phoneCtx = phoneCanvas.getContext('2d');
+  let currentAngle = 0;
+  let dragging = false;
+
+  function drawPhone(angleDeg) {
+    const ctx = phoneCtx;
+    const cx = 150, cy = 150;
+    ctx.clearRect(0, 0, 300, 300);
+
+    // Reference circle
+    ctx.strokeStyle = '#333';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.arc(cx, cy, 120, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Angle markers
+    ctx.fillStyle = '#555';
+    ctx.font = '11px system-ui';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const labels = ['0°', '90°', '180°', '270°'];
+    const positions = [
+      [cx, cy - 135], [cx + 135, cy], [cx, cy + 135], [cx - 135, cy]
+    ];
+    labels.forEach((l, i) => ctx.fillText(l, positions[i][0], positions[i][1]));
+
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.rotate(angleDeg * Math.PI / 180);
+
+    // Phone body
+    ctx.fillStyle = '#2a2a4e';
+    ctx.strokeStyle = '#555';
+    ctx.lineWidth = 2;
+    const pw = 50, ph = 90;
+    ctx.beginPath();
+    ctx.roundRect(-pw/2, -ph/2, pw, ph, 8);
+    ctx.fill();
+    ctx.stroke();
+
+    // Screen
+    ctx.fillStyle = '#1a1a2e';
+    ctx.fillRect(-pw/2 + 4, -ph/2 + 12, pw - 8, ph - 24);
+
+    // Top notch
+    ctx.fillStyle = '#555';
+    ctx.beginPath();
+    ctx.arc(0, -ph/2 + 7, 3, 0, Math.PI * 2);
+    ctx.fill();
+
+    // "TOP" label
+    ctx.fillStyle = '#e0c77a';
+    ctx.font = 'bold 8px system-ui';
+    ctx.textAlign = 'center';
+    ctx.fillText('TOP', 0, -ph/2 + 7);
+
+    // Home button
+    ctx.fillStyle = '#444';
+    ctx.beginPath();
+    ctx.arc(0, ph/2 - 7, 4, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.restore();
+
+    // World gravity arrow (always points down)
+    ctx.strokeStyle = '#f44336';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(cx, cy - 15);
+    ctx.lineTo(cx, cy + 15);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(cx - 5, cy + 10);
+    ctx.lineTo(cx, cy + 15);
+    ctx.lineTo(cx + 5, cy + 10);
+    ctx.stroke();
+    ctx.fillStyle = '#f44336';
+    ctx.font = '10px system-ui';
+    ctx.textAlign = 'left';
+    ctx.fillText('gravity', cx + 8, cy + 5);
+
+    // Screen gravity arrow (what sand sees)
+    const { ax, ay } = simulateAccel(angleDeg);
+    const g = accelToScreenGravity(ax, ay, currentPlatform);
+    const arrowLen = 40;
+    const mag = Math.sqrt(g.x * g.x + g.y * g.y) || 1;
+    const nx = g.x / mag, ny = g.y / mag;
+
+    // The arrow tip in phone-local screen coords, then rotate to world
+    const rad = angleDeg * Math.PI / 180;
+    // In phone's screen space, gravity points (g.x, g.y). Rotate this to world coords for display.
+    const worldAx = nx * Math.cos(rad) - ny * Math.sin(rad);
+    const worldAy = nx * Math.sin(rad) + ny * Math.cos(rad);
+
+    ctx.strokeStyle = '#4caf50';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(cx, cy);
+    ctx.lineTo(cx + worldAx * arrowLen, cy + worldAy * arrowLen);
+    ctx.stroke();
+    ctx.beginPath();
+    const tipX = cx + worldAx * arrowLen;
+    const tipY = cy + worldAy * arrowLen;
+    const perpX = -worldAy, perpY = worldAx;
+    ctx.moveTo(tipX - worldAx * 8 + perpX * 5, tipY - worldAy * 8 + perpY * 5);
+    ctx.lineTo(tipX, tipY);
+    ctx.lineTo(tipX - worldAx * 8 - perpX * 5, tipY - worldAy * 8 - perpY * 5);
+    ctx.stroke();
+    ctx.fillStyle = '#4caf50';
+    ctx.fillText('screen grav', cx + worldAx * arrowLen + 8, cy + worldAy * arrowLen);
+  }
+
+  function setAngle(deg) {
+    currentAngle = ((deg % 360) + 360) % 360;
+    const { ax, ay } = simulateAccel(currentAngle);
+    const g = accelToScreenGravity(ax, ay, currentPlatform);
+
+    document.getElementById('v-angle').textContent = currentAngle.toFixed(0) + '°';
+    document.getElementById('v-ax').textContent = ax.toFixed(2);
+    document.getElementById('v-ay').textContent = ay.toFixed(2);
+    document.getElementById('v-gx').textContent = g.x.toFixed(2);
+    document.getElementById('v-gy').textContent = g.y.toFixed(2);
+
+    // Direction label
+    const angle = Math.atan2(g.y, g.x) * 180 / Math.PI;
+    let dir = '';
+    if (angle > -22.5 && angle <= 22.5) dir = '→ Right';
+    else if (angle > 22.5 && angle <= 67.5) dir = '↘ Down-Right';
+    else if (angle > 67.5 && angle <= 112.5) dir = '↓ Down';
+    else if (angle > 112.5 && angle <= 157.5) dir = '↙ Down-Left';
+    else if (angle > 157.5 || angle <= -157.5) dir = '← Left';
+    else if (angle > -157.5 && angle <= -112.5) dir = '↖ Up-Left';
+    else if (angle > -112.5 && angle <= -67.5) dir = '↑ Up';
+    else if (angle > -67.5 && angle <= -22.5) dir = '↗ Up-Right';
+    document.getElementById('v-dir').textContent = dir;
+
+    // Update sand sim gravity
+    sandGravityX = g.x;
+    sandGravityY = g.y;
+
+    drawPhone(currentAngle);
+
+    // Update active button
+    document.querySelectorAll('#presets button').forEach(b => {
+      b.classList.toggle('active', parseInt(b.dataset.angle) === Math.round(currentAngle));
+    });
+  }
+
+  phoneCanvas.addEventListener('mousedown', e => { dragging = true; updateAngleFromMouse(e); });
+  window.addEventListener('mousemove', e => { if (dragging) updateAngleFromMouse(e); });
+  window.addEventListener('mouseup', () => dragging = false);
+
+  function updateAngleFromMouse(e) {
+    const rect = phoneCanvas.getBoundingClientRect();
+    const mx = e.clientX - rect.left - 150;
+    const my = e.clientY - rect.top - 150;
+    const angle = Math.atan2(mx, -my) * 180 / Math.PI;
+    setAngle(angle);
+  }
+
+  document.querySelectorAll('#presets button').forEach(btn => {
+    btn.addEventListener('click', () => setAngle(parseInt(btn.dataset.angle)));
+  });
+
+  // Platform toggle
+  function setPlatform(p) {
+    currentPlatform = p;
+    document.getElementById('v-platform').textContent = p === 'ios' ? 'iOS' : 'Android';
+    document.getElementById('btn-ios').style.background = p === 'ios' ? '#2a4e2a' : '#1a1a2e';
+    document.getElementById('btn-ios').style.color = p === 'ios' ? '#4caf50' : '#888';
+    document.getElementById('btn-ios').style.borderColor = p === 'ios' ? '#4caf50' : '#333';
+    document.getElementById('btn-android').style.background = p === 'android' ? '#2a4e2a' : '#1a1a2e';
+    document.getElementById('btn-android').style.color = p === 'android' ? '#4caf50' : '#888';
+    document.getElementById('btn-android').style.borderColor = p === 'android' ? '#4caf50' : '#333';
+    setAngle(currentAngle); // re-run with new platform
+    runTests();
+  }
+  document.getElementById('btn-ios').addEventListener('click', () => setPlatform('ios'));
+  document.getElementById('btn-android').addEventListener('click', () => setPlatform('android'));
+
+  // ====== MINI SAND SIMULATION ======
+  const sandCanvas = document.getElementById('sand-canvas');
+  const sandCtx = sandCanvas.getContext('2d');
+  const COLS = sandCanvas.width;
+  const ROWS = sandCanvas.height;
+  let sandGrid = new Uint8Array(COLS * ROWS);
+  let sandNext = new Uint8Array(COLS * ROWS);
+  let sandGravityX = 0, sandGravityY = 1;
+  let frameCount = 0;
+
+  const SAND_COLORS = [
+    [224, 199, 122], [210, 180, 100], [235, 210, 140],
+    [200, 170, 90], [240, 220, 155], [190, 160, 85],
+  ];
+
+  function sandIdx(x, y) { return y * COLS + x; }
+  function sandInBounds(x, y) { return x >= 0 && x < COLS && y >= 0 && y < ROWS; }
+
+  // Auto-spawn sand from the "top" relative to gravity
+  function autoSpawn() {
+    const mag = Math.sqrt(sandGravityX * sandGravityX + sandGravityY * sandGravityY) || 1;
+    const gx = sandGravityX / mag;
+    const gy = sandGravityY / mag;
+
+    // Spawn from the edge opposite to gravity direction
+    for (let i = 0; i < 3; i++) {
+      let sx, sy;
+      if (Math.abs(gy) >= Math.abs(gx)) {
+        // Gravity mostly vertical
+        sx = Math.floor(COLS * 0.3 + Math.random() * COLS * 0.4);
+        sy = gy > 0 ? Math.floor(Math.random() * 3) : ROWS - 1 - Math.floor(Math.random() * 3);
+      } else {
+        // Gravity mostly horizontal
+        sy = Math.floor(ROWS * 0.3 + Math.random() * ROWS * 0.4);
+        sx = gx > 0 ? Math.floor(Math.random() * 3) : COLS - 1 - Math.floor(Math.random() * 3);
+      }
+      if (sandInBounds(sx, sy) && sandGrid[sandIdx(sx, sy)] === 0) {
+        sandGrid[sandIdx(sx, sy)] = 1 + Math.floor(Math.random() * SAND_COLORS.length);
+      }
+    }
+  }
+
+  function updateSand() {
+    sandNext.set(sandGrid);
+
+    const goDown = sandGravityY >= 0;
+    const goRight = sandGravityX >= 0;
+    const yStart = goDown ? ROWS - 1 : 0;
+    const yEnd = goDown ? -1 : ROWS;
+    const yStep = goDown ? -1 : 1;
+    const xStart = goRight ? COLS - 1 : 0;
+    const xEnd = goRight ? -1 : COLS;
+    const xStep = goRight ? -1 : 1;
+
+    const mag = Math.sqrt(sandGravityX * sandGravityX + sandGravityY * sandGravityY) || 1;
+    const gx = sandGravityX / mag;
+    const gy = sandGravityY / mag;
+
+    for (let y = yStart; y !== yEnd; y += yStep) {
+      for (let x = xStart; x !== xEnd; x += xStep) {
+        const i = sandIdx(x, y);
+        if (sandGrid[i] === 0) continue;
+        const color = sandGrid[i];
+
+        const dx = Math.round(gx);
+        const dy = Math.round(gy);
+
+        if (dx === 0 && dy === 0) continue;
+
+        const nx1 = x + dx, ny1 = y + dy;
+        if (sandInBounds(nx1, ny1) && sandNext[sandIdx(nx1, ny1)] === 0) {
+          sandNext[sandIdx(nx1, ny1)] = color;
+          sandNext[i] = 0;
+          continue;
+        }
+
+        const px1 = -dy, py1 = dx;
+        const px2 = dy, py2 = -dx;
+        const s1x = x + dx + px1, s1y = y + dy + py1;
+        const s2x = x + dx + px2, s2y = y + dy + py2;
+        const can1 = sandInBounds(s1x, s1y) && sandNext[sandIdx(s1x, s1y)] === 0;
+        const can2 = sandInBounds(s2x, s2y) && sandNext[sandIdx(s2x, s2y)] === 0;
+
+        if (can1 && can2) {
+          if (Math.random() < 0.5) {
+            sandNext[sandIdx(s1x, s1y)] = color;
+          } else {
+            sandNext[sandIdx(s2x, s2y)] = color;
+          }
+          sandNext[i] = 0;
+        } else if (can1) {
+          sandNext[sandIdx(s1x, s1y)] = color;
+          sandNext[i] = 0;
+        } else if (can2) {
+          sandNext[sandIdx(s2x, s2y)] = color;
+          sandNext[i] = 0;
+        }
+      }
+    }
+
+    const tmp = sandGrid;
+    sandGrid = sandNext;
+    sandNext = tmp;
+  }
+
+  function drawSand() {
+    const imgData = sandCtx.createImageData(COLS, ROWS);
+    const d = imgData.data;
+    for (let y = 0; y < ROWS; y++) {
+      for (let x = 0; x < COLS; x++) {
+        const i = sandIdx(x, y);
+        const pi = i * 4;
+        if (sandGrid[i] !== 0) {
+          const c = SAND_COLORS[(sandGrid[i] - 1) % SAND_COLORS.length];
+          d[pi] = c[0]; d[pi+1] = c[1]; d[pi+2] = c[2]; d[pi+3] = 255;
+        } else {
+          const t = y / ROWS;
+          d[pi] = Math.floor(26 + t * 8);
+          d[pi+1] = Math.floor(26 + t * 4);
+          d[pi+2] = Math.floor(46 + t * 12);
+          d[pi+3] = 255;
+        }
+      }
+    }
+    sandCtx.putImageData(imgData, 0, 0);
+  }
+
+  function sandLoop() {
+    frameCount++;
+    if (frameCount % 3 === 0) autoSpawn();
+    updateSand();
+    updateSand();
+    drawSand();
+    requestAnimationFrame(sandLoop);
+  }
+
+  // ====== AUTOMATED TESTS ======
+  function runTests() {
+    const results = document.getElementById('test-results');
+    let html = '<h3 style="color:#e0c77a;margin-bottom:8px;">Gravity Vector Tests</h3>';
+    const tests = [
+      { angle: 0,   expectDir: 'down',  expectGx: 0, expectGy: 1 },
+      { angle: 90,  expectDir: 'right', expectGx: 1, expectGy: 0 },
+      { angle: 180, expectDir: 'up',    expectGx: 0, expectGy: -1 },
+      { angle: 270, expectDir: 'left',  expectGx: -1, expectGy: 0 },
+      { angle: 45,  expectDir: 'down-right', expectGx: 0.707, expectGy: 0.707 },
+      { angle: 135, expectDir: 'up-right',   expectGx: 0.707, expectGy: -0.707 },
+      { angle: 225, expectDir: 'up-left',    expectGx: -0.707, expectGy: -0.707 },
+      { angle: 315, expectDir: 'down-left',  expectGx: -0.707, expectGy: 0.707 },
+    ];
+
+    let allPass = true;
+    tests.forEach(t => {
+      const { ax, ay } = simulateAccel(t.angle);
+      const g = accelToScreenGravity(ax, ay, currentPlatform);
+      const tol = 0.02;
+      const passX = Math.abs(g.x - t.expectGx) < tol;
+      const passY = Math.abs(g.y - t.expectGy) < tol;
+      const pass = passX && passY;
+      if (!pass) allPass = false;
+      html += `<div class="${pass ? 'pass' : 'fail'}">` +
+        `${pass ? '✓' : '✗'} ${t.angle}° → (${g.x.toFixed(2)}, ${g.y.toFixed(2)}) ` +
+        `expect (${t.expectGx.toFixed(2)}, ${t.expectGy.toFixed(2)}) [${t.expectDir}]</div>`;
+    });
+
+    html = `<div style="margin-bottom:4px;font-weight:bold;" class="${allPass ? 'pass' : 'fail'}">` +
+      `${allPass ? 'ALL TESTS PASS' : 'SOME TESTS FAIL'}</div>` + html;
+    results.innerHTML = html;
+  }
+
+  // Init
+  setAngle(0);
+  sandLoop();
+  runTests();
+})();
+</script>
+</body>
+</html>
