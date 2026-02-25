@@ -239,17 +239,27 @@
 
   // --- Device orientation ---
   function handleOrientation(e) {
-    // gamma: left/right tilt (-90 to 90)
-    // beta: front/back tilt (-180 to 180)
-    const gamma = e.gamma || 0; // left/right
-    const beta = e.beta || 0;   // front/back
+    const alpha = (e.alpha || 0) * Math.PI / 180;
+    const beta  = (e.beta  || 0) * Math.PI / 180;
+    const gamma = (e.gamma || 0) * Math.PI / 180;
 
-    // Clamp and normalize
-    const clampedGamma = Math.max(-45, Math.min(45, gamma)) / 45;
-    const clampedBeta = Math.max(-45, Math.min(45, beta)) / 45;
+    // Compute real gravity vector projected onto the screen plane
+    // using the rotation defined by the Euler angles (ZXY convention).
+    // Earth gravity points down (0, 0, -1) in world frame.
+    // We want the x and y components of that vector in device frame.
+    const gx =  Math.sin(gamma) * Math.cos(beta) - Math.sin(beta) * Math.sin(alpha) * Math.cos(gamma);
+    const gy =  Math.sin(beta) * Math.cos(alpha);
 
-    gravityX = clampedGamma;
-    gravityY = Math.max(0.15, clampedBeta); // always some downward pull minimum
+    // Smooth it a bit for nice feel
+    const smoothing = 0.3;
+    gravityX = gravityX * (1 - smoothing) + gx * smoothing;
+    gravityY = gravityY * (1 - smoothing) + gy * smoothing;
+
+    // Ensure there's always *some* gravity so grains don't freeze
+    const mag = Math.sqrt(gravityX * gravityX + gravityY * gravityY);
+    if (mag < 0.1) {
+      gravityY = gravityY < 0 ? -0.1 : 0.1;
+    }
 
     orientationEnabled = true;
   }
@@ -279,7 +289,7 @@
       const speed = 0.3;
       if (e.key === 'ArrowLeft') gravityX = Math.max(-1, gravityX - speed);
       if (e.key === 'ArrowRight') gravityX = Math.min(1, gravityX + speed);
-      if (e.key === 'ArrowUp') gravityY = Math.max(0.15, gravityY - speed);
+      if (e.key === 'ArrowUp') gravityY = Math.max(-1, gravityY - speed);
       if (e.key === 'ArrowDown') gravityY = Math.min(1, gravityY + speed);
       if (e.key === 'c') { grid.fill(EMPTY); } // clear
       orientationEnabled = true;
