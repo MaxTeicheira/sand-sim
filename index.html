@@ -25,10 +25,10 @@
     backdrop-filter: blur(12px);
     -webkit-backdrop-filter: blur(12px);
     display: flex; align-items: center; justify-content: center;
-    gap: 12px; z-index: 5;
+    gap: 10px; z-index: 5;
   }
   .mat-btn {
-    width: 36px; height: 36px; border-radius: 50%; border: 2px solid transparent;
+    width: 34px; height: 34px; border-radius: 50%; border: 2px solid transparent;
     cursor: pointer; transition: border-color 0.15s, box-shadow 0.15s;
     -webkit-tap-highlight-color: transparent;
   }
@@ -56,6 +56,7 @@
   const MAT_WOOD  = 0x40;
   const MAT_FIRE  = 0x50;
   const MAT_ICE   = 0x60;
+  const MAT_OIL   = 0x70;
 
   // --- Helpers ---
   function matType(cell)    { return cell & 0xF0; }
@@ -65,10 +66,13 @@
     const t = matType(cell);
     return t === MAT_STONE || t === MAT_WOOD || t === MAT_ICE;
   }
-  function isLiquid(cell) { return matType(cell) === MAT_WATER; }
+  function isLiquid(cell) {
+    const t = matType(cell);
+    return t === MAT_WATER || t === MAT_OIL;
+  }
   function isMovable(cell) {
     const t = matType(cell);
-    return t === MAT_SAND || t === MAT_WATER || t === MAT_FIRE;
+    return t === MAT_SAND || t === MAT_WATER || t === MAT_FIRE || t === MAT_OIL;
   }
 
   // --- Color palettes ---
@@ -87,6 +91,9 @@
   ];
   const ICE_COLORS = [
     [180, 220, 255], [200, 235, 255], [170, 210, 245], [190, 225, 250],
+  ];
+  const OIL_COLORS = [
+    [45, 35, 20], [55, 42, 25], [40, 30, 18], [50, 38, 22],
   ];
 
   function fireColor(lifetime) {
@@ -109,6 +116,7 @@
       case MAT_WOOD:  return WOOD_COLORS[v % WOOD_COLORS.length];
       case MAT_FIRE:  return fireColor(v);
       case MAT_ICE:   return ICE_COLORS[v % ICE_COLORS.length];
+      case MAT_OIL:   return OIL_COLORS[v % OIL_COLORS.length];
       default: return null;
     }
   }
@@ -121,6 +129,7 @@
     { type: MAT_WOOD,  label: 'Wood',  color: '#8b5a2b' },
     { type: MAT_FIRE,  label: 'Fire',  color: '#ff6600' },
     { type: MAT_ICE,   label: 'Ice',   color: '#b4dcff' },
+    { type: MAT_OIL,   label: 'Oil',   color: '#5a4428' },
   ];
 
   let activeMaterial = MAT_SAND;
@@ -211,6 +220,7 @@
           case MAT_WOOD:  variant = Math.floor(Math.random() * 4); break;
           case MAT_FIRE:  variant = 15; break; // max lifetime
           case MAT_ICE:   variant = Math.floor(Math.random() * 4); break;
+          case MAT_OIL:   variant = Math.floor(Math.random() * 4); break;
           default: variant = 0;
         }
         // Fire can overwrite empty or wood
@@ -296,6 +306,9 @@
           case MAT_ICE:
             updateIce(x, y, i, cell);
             break;
+          case MAT_OIL:
+            updateOil(x, y, i, cell, dx, dy, px1, py1, px2, py2);
+            break;
           // MAT_STONE: no update
         }
       }
@@ -314,8 +327,9 @@
       if (nextGrid[ti] === EMPTY) {
         nextGrid[ti] = cell; nextGrid[i] = EMPTY; return;
       }
-      // Density swap: sand sinks through water
-      if (matType(nextGrid[ti]) === MAT_WATER) {
+      // Density swap: sand sinks through water and oil
+      const belowType = matType(nextGrid[ti]);
+      if (belowType === MAT_WATER || belowType === MAT_OIL) {
         const w = nextGrid[ti];
         nextGrid[ti] = cell; nextGrid[i] = w; return;
       }
@@ -324,8 +338,9 @@
     // Diagonal slide
     const s1x = x + dx + px1, s1y = y + dy + py1;
     const s2x = x + dx + px2, s2y = y + dy + py2;
-    const can1 = inBounds(s1x, s1y) && (nextGrid[idx(s1x, s1y)] === EMPTY || matType(nextGrid[idx(s1x, s1y)]) === MAT_WATER);
-    const can2 = inBounds(s2x, s2y) && (nextGrid[idx(s2x, s2y)] === EMPTY || matType(nextGrid[idx(s2x, s2y)]) === MAT_WATER);
+    const canSlide = c => c === EMPTY || matType(c) === MAT_WATER || matType(c) === MAT_OIL;
+    const can1 = inBounds(s1x, s1y) && canSlide(nextGrid[idx(s1x, s1y)]);
+    const can2 = inBounds(s2x, s2y) && canSlide(nextGrid[idx(s2x, s2y)]);
 
     let target = -1;
     if (can1 && can2) {
@@ -351,8 +366,16 @@
   function updateWater(x, y, i, cell, dx, dy, px1, py1, px2, py2, gx, gy) {
     // Fall straight down (in gravity direction)
     const nx1 = x + dx, ny1 = y + dy;
-    if (inBounds(nx1, ny1) && nextGrid[idx(nx1, ny1)] === EMPTY) {
-      nextGrid[idx(nx1, ny1)] = cell; nextGrid[i] = EMPTY; return;
+    if (inBounds(nx1, ny1)) {
+      const belowI = idx(nx1, ny1);
+      if (nextGrid[belowI] === EMPTY) {
+        nextGrid[belowI] = cell; nextGrid[i] = EMPTY; return;
+      }
+      // Water sinks through oil (water is denser)
+      if (matType(nextGrid[belowI]) === MAT_OIL) {
+        const o = nextGrid[belowI];
+        nextGrid[belowI] = cell; nextGrid[i] = o; return;
+      }
     }
 
     // Diagonal
@@ -417,13 +440,22 @@
         if (!inBounds(nx, ny)) continue;
         const ni = idx(nx, ny);
         const neighbor = nextGrid[ni];
+        const ntype = matType(neighbor);
         // Ignite wood (3% per frame)
-        if (matType(neighbor) === MAT_WOOD && Math.random() < 0.03) {
+        if (ntype === MAT_WOOD && Math.random() < 0.03) {
+          nextGrid[ni] = makeCell(MAT_FIRE, 15);
+        }
+        // Ignite oil (8% per frame — very flammable)
+        if (ntype === MAT_OIL && Math.random() < 0.08) {
           nextGrid[ni] = makeCell(MAT_FIRE, 15);
         }
         // Melt ice (5% per frame)
-        if (matType(neighbor) === MAT_ICE && Math.random() < 0.05) {
+        if (ntype === MAT_ICE && Math.random() < 0.05) {
           nextGrid[ni] = makeCell(MAT_WATER, Math.floor(Math.random() * 4));
+        }
+        // Destroy stone (0.5% per frame — slow erosion)
+        if (ntype === MAT_STONE && Math.random() < 0.005) {
+          nextGrid[ni] = EMPTY;
         }
       }
     }
@@ -454,6 +486,69 @@
 
   function updateIce(x, y, i, cell) {
     // Ice is immovable — melting handled by fire's update
+  }
+
+  function updateOil(x, y, i, cell, dx, dy, px1, py1, px2, py2) {
+    // Falls like water
+    const nx1 = x + dx, ny1 = y + dy;
+    if (inBounds(nx1, ny1) && nextGrid[idx(nx1, ny1)] === EMPTY) {
+      nextGrid[idx(nx1, ny1)] = cell; nextGrid[i] = EMPTY; return;
+    }
+
+    // Density: oil floats on water (water sinks, oil rises)
+    if (inBounds(nx1, ny1) && matType(nextGrid[idx(nx1, ny1)]) === MAT_WATER) {
+      // Oil does NOT sink into water — it stays. But if water is above oil, swap.
+    }
+    // Check if water is directly above (against gravity) — swap so oil floats
+    const ux = x - dx, uy = y - dy;
+    if (inBounds(ux, uy) && matType(nextGrid[idx(ux, uy)]) === MAT_WATER) {
+      const wi = idx(ux, uy);
+      const w = nextGrid[wi];
+      nextGrid[wi] = cell;
+      nextGrid[i] = w;
+      return;
+    }
+
+    // Diagonal
+    const s1x = x + dx + px1, s1y = y + dy + py1;
+    const s2x = x + dx + px2, s2y = y + dy + py2;
+    const can1 = inBounds(s1x, s1y) && nextGrid[idx(s1x, s1y)] === EMPTY;
+    const can2 = inBounds(s2x, s2y) && nextGrid[idx(s2x, s2y)] === EMPTY;
+
+    if (can1 && can2) {
+      const ti = Math.random() < 0.5 ? idx(s1x, s1y) : idx(s2x, s2y);
+      nextGrid[ti] = cell; nextGrid[i] = EMPTY; return;
+    } else if (can1) {
+      nextGrid[idx(s1x, s1y)] = cell; nextGrid[i] = EMPTY; return;
+    } else if (can2) {
+      nextGrid[idx(s2x, s2y)] = cell; nextGrid[i] = EMPTY; return;
+    }
+
+    // Lateral spread (slower than water — 1-2 cells)
+    const spread = 1 + Math.floor(Math.random() * 2);
+    const dir = Math.random() < 0.5 ? 1 : -1;
+    for (let s = 1; s <= spread; s++) {
+      const lx = x + px1 * s * dir;
+      const ly = y + py1 * s * dir;
+      if (!inBounds(lx, ly)) break;
+      if (nextGrid[idx(lx, ly)] !== EMPTY) break;
+      if (s === spread) {
+        nextGrid[idx(lx, ly)] = cell;
+        nextGrid[i] = EMPTY;
+        return;
+      }
+    }
+    for (let s = 1; s <= spread; s++) {
+      const lx = x + px1 * s * (-dir);
+      const ly = y + py1 * s * (-dir);
+      if (!inBounds(lx, ly)) break;
+      if (nextGrid[idx(lx, ly)] !== EMPTY) break;
+      if (s === spread) {
+        nextGrid[idx(lx, ly)] = cell;
+        nextGrid[i] = EMPTY;
+        return;
+      }
+    }
   }
 
   // --- Drawing ---
@@ -772,9 +867,9 @@
       if (e.key === 'c') { grid.fill(EMPTY); vx.fill(0); vy.fill(0); }
       orientationEnabled = true;
 
-      // Number keys 1-6 for material selection
+      // Number keys 1-7 for material selection
       const num = parseInt(e.key);
-      if (num >= 1 && num <= 6) {
+      if (num >= 1 && num <= MATERIALS.length) {
         activeMaterial = MATERIALS[num - 1].type;
         toolbar.querySelectorAll('.mat-btn').forEach((b, i) => {
           b.classList.toggle('active', i === num - 1);
